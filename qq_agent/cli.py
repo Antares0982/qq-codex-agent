@@ -56,7 +56,6 @@ async def run(settings, login):
         workers = [
             asyncio.create_task(bot.listen(agent.receive)),
             asyncio.create_task(agent.work()),
-            asyncio.create_task(agent.schedule_profiles()),
             asyncio.create_task(agent.cleanup.cleanup_files()),
             asyncio.create_task(watch_diagnostics(settings.state_dir)),
             asyncio.create_task(stop.wait()),
@@ -66,13 +65,11 @@ async def run(settings, login):
             for task in done:
                 task.result()
         finally:
-            await agent.close_timers()
-            for task in [*workers, *agent.controls, *agent.receivers.values()]:
+            for task in [*workers, *agent.controls]:
                 task.cancel()
             await asyncio.gather(
                 *workers,
                 *agent.controls,
-                *agent.receivers.values(),
                 return_exceptions=True,
             )
             server.close()

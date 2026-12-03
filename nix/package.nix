@@ -29,6 +29,5 @@ pkgs.runCommand "qq-codex-agent" { nativeBuildInputs = [ pkgs.makeWrapper ]; } '
     --add-flags ${source}/check_sandbox.py
   makeWrapper ${env}/bin/python "$out/bin/qq-codex-python"
   "$out/bin/qq-codex-agent" --help >/dev/null
-  "$out/bin/qq-codex-python" -I -c 'from qq_agent.stickers import load_stickers; from qq_agent.faces import FACES; load_stickers(); assert FACES["178"] == "斜眼笑"'
   ${testEnv}/bin/python -m pytest -v -p no:cacheprovider ${source}
 ''

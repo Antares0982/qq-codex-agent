@@ -46,7 +46,7 @@ class Cleanup:
                             )
                     except OSError as error:
                         report(error)
-        for table in ("generated_images", "image_deliveries", "received_images"):
+        for table in ("generated_images", "image_deliveries"):
             rows = self.db.execute(
                 f"SELECT DISTINCT path FROM {table} WHERE folder=?", (folder.name,)
             ).fetchall()
@@ -71,44 +71,14 @@ class Cleanup:
     def clean_files(self):
         cutoff = time.time() - FILE_RETENTION
         busy = set(self.jobs) | self.resetting | set(self.contexts)
-        for (key,) in self.db.execute(
-            "SELECT key FROM group_state UNION SELECT key FROM system_messages"
-        ).fetchall():
-            if key in busy:
-                continue
-            with self.db:
-                self.db.execute(
-                    "DELETE FROM system_messages WHERE key=? AND created<?",
-                    (key, cutoff),
-                )
-                self.db.execute(
-                    "DELETE FROM group_messages WHERE key=? AND (consumed=1 OR (category='low' AND priority=0 AND batch IS NULL)) AND created<?",
-                    (key, cutoff),
-                )
-                self.db.execute(
-                    "DELETE FROM group_batches WHERE key=? AND status NOT IN ('pending','submitting','submitted') AND created<?",
-                    (key, cutoff),
-                )
-                self.db.execute(
-                    "DELETE FROM received_images WHERE key=? AND path IS NULL AND created<? AND NOT EXISTS (SELECT 1 FROM group_messages WHERE group_messages.key=received_images.key AND consumed=0)",
-                    (key, cutoff),
-                )
-        folders = {
-            folder
-            for key, folder in self.db.execute("SELECT key, folder FROM sessions")
-            if key in busy
-        }
-        folders.update(context.folder.name for context in self.contexts.values())
-        with workspace_directory(self.settings.workspace_dir) as root:
-            for name in os.listdir(root):
-                if name in folders:
-                    continue
-                try:
-                    info = os.stat(name, dir_fd=root, follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        self.clean_folder(self.settings.workspace_dir / name, cutoff)
-                except OSError as error:
-                    LOG.warning("Workspace cleanup failed error=%s", log_text(error))
+        folders = self.db.execute(
+            "SELECT key, folder FROM sessions WHERE key LIKE 'private-%'"
+        )
+        for key, name in folders:
+            if key not in busy:
+                folder = self.settings.workspace_dir / name
+                if folder.is_dir() and not folder.is_symlink():
+                    self.clean_folder(folder, cutoff)
 
     async def cleanup_files(self):
         while True:

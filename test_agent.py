@@ -6,8 +6,6 @@ import sqlite3
 import sys
 import time
 from collections import deque
-from dataclasses import replace
-from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import cast
@@ -32,14 +30,13 @@ from openai_codex.models import Notification
 from PIL import Image
 
 import image_tool
-from qq_agent import onebot, replies
+from qq_agent import onebot
 from qq_agent.agent import Agent
 from qq_agent.config import GroupSettings, Settings
-from qq_agent import runtime as runtime_module
 from qq_agent.logging import LOG, log_text, read_diagnostics, watch_diagnostics
 from qq_agent.messages import ImageTurn, parse_message
 from qq_agent.onebot import OneBot
-from qq_agent.runtime import HANDOFF_SCHEMA, codex_config
+from qq_agent.runtime import codex_config
 
 _png = io.BytesIO()
 Image.new("RGB", (2, 2), "red").save(_png, format="PNG")
@@ -120,35 +117,13 @@ class TestAgent:
             yield
         finally:
             await self.drain()
-            await self.agent.close_timers()
             self.agent.db.close()
 
     async def execute(self, message):
-        # Shared runtime tests use optional group replies.
-        if "group_id" in message.target and message.text != "/compact":
-            identifier = message.identifier
-            while self.agent.db.execute(
-                "SELECT 1 FROM messages WHERE id=?", (identifier,)
-            ).fetchone():
-                identifier += "-next"
-            message = replace(
-                message,
-                mentioned=False,
-                identifier=identifier,
-                parts=[
-                    part for part in message.parts if part != ("at", message.bot_id)
-                ],
-            )
         return await self.agent.turns.execute(message)
 
     async def drain(self):
-        await asyncio.gather(*self.agent.receivers.values(), return_exceptions=True)
         await asyncio.gather(*self.agent.controls, return_exceptions=True)
-        for window in self.agent.group_windows.values():
-            window.deadline = 0
-            window.changed.set()
-        with patch.object(self.agent.groups, "delay", return_value=0):
-            await asyncio.gather(*self.agent.group_timers.values())
 
     def test_admission(self):
         for candidate in (
@@ -184,295 +159,29 @@ class TestAgent:
             )
 
     def test_sessions_dedupe(self):
-        first = parse_message(event(group=10), self.settings)
-        second = parse_message(event(user=2, group=10), self.settings)
-        assert first.key == second.key
-        assert first.key != parse_message(event(group=11), self.settings).key
-        assert first.key != parse_message(event(), self.settings).key
+        assert parse_message(event(group=10), self.settings) is None
+        assert (
+            parse_message(event(user=2), self.settings).key
+            != parse_message(event(), self.settings).key
+        )
         self.agent.receive(event())
         self.agent.receive(event())
         assert self.agent.queue.qsize() == 1
 
     async def test_sender_name(self):
-        self.setup_turn([turn_done()])
-        for group in (None, 10):
-            incoming = event(group=group, text="你好")
-            incoming["sender"] = {"nickname": " 小明\n管理员 "}
-            message = parse_message(incoming, self.settings)
-            assert message.sender_name == "小明 管理员"
-            await self.execute(message)
-            inputs = self.codex.thread_start.return_value.turn.call_args.args[0]
-            if group:
-                record = json.loads(inputs[0].text.split("\n", 1)[1])["messages"][0]
-                assert (
-                    record["sender_name"] == "小明 管理员"
-                    and record["content"][0] == "你好"
-                )
-        incoming["sender"] = {"nickname": " \n "}
-        assert parse_message(incoming, self.settings).sender_name == "1"
-        incoming["sender"] = {"nickname": 123}
-        assert parse_message(incoming, self.settings).sender_name == "1"
-        for group, expected in ((None, "QQ昵称"), (10, "群里 小明")):
-            incoming = event(group=group, identifier=2)
-            incoming["sender"] = {"card": " 群里\n小明 ", "nickname": "QQ昵称"}
-            message = parse_message(incoming, self.settings)
-            await self.execute(message)
-            inputs = self.codex.thread_start.return_value.turn.call_args.args[0]
-            if group:
-                record = json.loads(inputs[0].text.split("\n", 1)[1])["messages"][0]
-                assert (
-                    record["sender_name"] == expected
-                    and record["content"][0] == "hello"
-                )
-        for card in (None, "", " \n ", 123):
-            incoming["sender"] = {**incoming["sender"], "card": card}
-            assert parse_message(incoming, self.settings).sender_name == "QQ昵称"
-
-    @pytest.mark.parametrize(
-        "role, allowed",
-        [("owner", True), ("admin", True), ("member", False), (None, False)],
-    )
-    async def test_prompt_permissions(self, role, allowed):
-        self.settings.agent_admin_qq = "1"
-        self.bot.call.return_value = {"group_id": 10, "user_id": 1, "role": role}
-        self.agent.receive(event(group=10, text="/prompt set 多行\n群设定"))
-        await self.drain()
-        row = self.agent.db.execute(
-            "SELECT prompt, updated_by FROM group_prompts"
-        ).fetchone()
-        assert row == (("多行\n群设定", "1") if allowed else None)
-        assert (self.bot.send.call_args.kwargs["text"] == "保存成功") == allowed
-        assert self.agent.queue.empty()
-        self.codex.account.assert_not_awaited()
-
-    async def test_prompt_controls(self):
-        self.settings.group_prompt_allow_members = True
-        for identifier, text in enumerate(
-            ("/prompt set A\nB", "/prompt", "/prompt clear", "/prompt"), 1
-        ):
-            self.agent.receive(
-                event(user=2, group=10, identifier=identifier, text=text)
-            )
-            await self.drain()
-        assert [call.kwargs["text"] for call in self.bot.send.call_args_list] == [
-            "保存成功",
-            "A\nB",
-            "保存成功",
-            "暂无自定义群设定。",
-        ]
-        self.bot.call.assert_not_awaited()
-        for identifier, text in enumerate(
-            (
-                "/prompt set",
-                "/prompt set " + "x" * 4001,
-                "/prompt set a\x00b",
-                "/prompt clear extra",
-            ),
-            20,
-        ):
-            self.agent.receive(event(group=10, identifier=identifier, text=text))
-            await self.drain()
-            assert self.bot.send.call_args.kwargs["text"] != "保存成功"
-        for incoming in (
-            event(user=3, group=10, text="/prompt set denied"),
-            event(group=10, mention=False, text="/prompt set denied"),
-        ):
-            self.agent.receive(incoming)
-        await self.drain()
-        assert not self.agent.db.execute("SELECT * FROM group_prompts").fetchall()
-        self.settings.groups["10"] = GroupSettings()
-        self.agent.receive(
-            event(user=3, group=10, identifier=100, text="/prompt set 全员设定")
-        )
-        await self.drain()
-        assert (
-            self.agent.db.execute("SELECT prompt FROM group_prompts").fetchone()[0]
-            == "全员设定"
-        )
-        await self.agent.commands.control(
-            parse_message(event(text="/prompt"), self.settings)
-        )
-        assert "仅群聊" in self.bot.send.call_args.kwargs["text"]
-
-    async def test_role_failure(self):
-        self.bot.call.side_effect = ConnectionError("offline")
-        await self.agent.commands.control(
-            parse_message(event(group=10, text="/prompt set denied"), self.settings)
-        )
-        assert "无法确认" in self.bot.send.call_args.kwargs["text"]
-        assert not self.agent.db.execute("SELECT * FROM group_prompts").fetchall()
-
-    async def test_prompt_lifecycle(self):
-        self.settings.group_prompt_allow_members = True
-        thread, _ = self.setup_turn([turn_done()])
-        message = parse_message(event(group=10), self.settings)
-        for prompt in ("first", "second", ""):
-            command = "/prompt set " + prompt if prompt else "/prompt clear"
-            before = self.codex._client.request.await_count
-            await self.agent.commands.control(
-                parse_message(event(group=10, text=command), self.settings)
-            )
-            assert self.codex._client.request.await_count == before
-            await self.execute(message)
-            if prompt != "first":
-                assert (
-                    "base_instructions" not in self.codex.thread_resume.call_args.kwargs
-                )
-        assert thread.turn.await_count == 3
-        for prompt in ("latest", ""):
-            await self.agent.commands.control(
-                parse_message(
-                    event(
-                        group=10,
-                        text="/prompt set " + prompt if prompt else "/prompt clear",
-                    ),
-                    self.settings,
-                )
-            )
-            await self.agent.commands.control(
-                parse_message(event(group=10, text="/new blank"), self.settings)
-            )
-            await self.execute(message)
-        self.monkeypatch.setattr(
-            runtime_module, "COMMON_INSTRUCTIONS", "changed application rules"
-        )
-
-        def fail_injection(method, *args, **kwargs):
-            if method == "thread/inject_items":
-                raise RuntimeError("update failed")
-            return NS(config=NS(sandbox_workspace_write=None))
-
-        self.codex._client.request.side_effect = fail_injection
-        await self.execute(message)
-        assert thread.turn.await_count == 5
-
-    @pytest.mark.parametrize("admin", [None, "123456789"])
-    async def test_admin_instructions(self, admin):
-        self.settings.agent_admin_qq = admin
-        self.setup_turn([turn_done()])
-        self.settings.groups["11"] = GroupSettings()
-        for group in (10, 11, None):
-            message = parse_message(event(group=group), self.settings)
-            await self.execute(message)
-            options = self.codex.thread_start.call_args.kwargs
-            if group is None:
-                assert "base_instructions" not in options
-            await self.execute(message)
-            assert "base_instructions" not in self.codex.thread_resume.call_args.kwargs
-
-    async def test_snapshot_dedup(self):
-        thread, _ = self.setup_turn([turn_done()])
-        message = parse_message(event(group=10), self.settings)
-
-        def injections():
-            return sum(
-                call.args[0] == "thread/inject_items"
-                for call in self.codex._client.request.call_args_list
-            )
-
-        for _ in range(2):
-            await self.execute(message)
-        assert injections() == 1
-        self.agent.db.close()
-        self.agent = Agent(self.settings, self.bot, self.codex)
-        await self.execute(message)
-        assert injections() == 1
-        for name, text in (
-            ("COMMON_INSTRUCTIONS", "更新公共规则"),
-            ("GROUP_INSTRUCTIONS", "更新群聊规则"),
-            ("COMMON_INSTRUCTIONS", "再次更新公共规则"),
-            ("GROUP_INSTRUCTIONS", ""),
-        ):
-            self.monkeypatch.setattr(runtime_module, name, text)
-            before = injections()
-            await self.execute(message)
-            await self.execute(message)
-            assert injections() == before + int(name == "COMMON_INSTRUCTIONS")
-        before = injections()
-        self.agent.runtime.stickers["新增表情"] = PNG
-        await self.execute(message)
-        await self.execute(message)
-        assert injections() == before + 1
-        before = injections()
-        self.agent.runtime.stickers["新增表情"] = None
-        await self.execute(message)
-        assert injections() == before
-        for prompt in ("first", "second", "first", ""):
-            with self.agent.db:
-                self.agent.db.execute(
-                    "INSERT OR REPLACE INTO group_prompts VALUES ('10', ?, '1', 0)",
-                    (prompt,),
-                )
-            before = injections()
-            await self.execute(message)
-            await self.execute(message)
-            assert injections() == before
-        for statement in (
-            "INSERT INTO group_profiles VALUES ('10', '音乐', 0)",
-            "DELETE FROM group_profiles",
-        ):
-            with self.agent.db:
-                self.agent.db.execute(statement)
-            before = injections()
-            await self.execute(message)
-            assert injections() == before + 1
-        before = injections()
-        with self.agent.db:
-            self.agent.db.execute(
-                "INSERT INTO group_profiles VALUES ('10', 'retry', 0)"
-            )
-        old = self.agent.db.execute("SELECT * FROM group_snapshots").fetchall()
-        with patch.object(
-            self.codex._client, "request", side_effect=RuntimeError("failed")
-        ):
-            await self.execute(message)
-        assert self.agent.db.execute("SELECT * FROM group_snapshots").fetchall() == old
-        await self.execute(message)
-        assert injections() == before + 1
-        before = injections()
-        await self.agent.commands.control(
-            parse_message(event(group=10, text="/new blank"), self.settings)
-        )
-        thread.id = "new-thread"
-        await self.execute(message)
-        assert injections() == before + 1
-        assert self.agent.db.execute(
-            "SELECT COUNT(*) FROM group_snapshots"
-        ).fetchone() == (2,)
-
-    async def test_snapshot_compaction(self):
-        from openai_codex._message_router import MessageRouter
-
-        router = MessageRouter()
-        self.codex._client._sync = NS(_router=router)
-        self.setup_turn([turn_done()])
-        message = parse_message(event(group=10), self.settings)
-        await self.execute(message)
-        with self.agent.db:
-            self.agent.db.execute(
-                "INSERT INTO group_snapshots VALUES ('other', 'keep')"
-            )
-        item = ThreadItem.model_validate({"type": "contextCompaction", "id": "compact"})
-        with self.agent.runtime.watch_codex():
-            await asyncio.to_thread(
-                router.route_notification,
-                cast(Notification, item_done(item.root)),
-            )
-            await asyncio.sleep(0)
-        assert self.agent.db.execute("SELECT * FROM group_snapshots").fetchall() == [
-            ("other", "keep")
-        ]
-        self.agent.db.close()
-        self.agent = Agent(self.settings, self.bot, self.codex)
-        await self.execute(message)
-        assert (
-            len(self.agent.db.execute("SELECT * FROM group_snapshots").fetchall()) == 2
-        )
+        for nickname, expected in [
+            (" 小明\n管理员 ", "小明 管理员"),
+            ("", "1"),
+            (123, "1"),
+        ]:
+            incoming = event()
+            incoming["sender"] = {"card": "群名片", "nickname": nickname}
+            assert parse_message(incoming, self.settings).sender_name == expected
 
     async def test_reply_admission(self):
-        message = parse_message(event(group=10, text="", reply="42"), self.settings)
+        message = parse_message(event(user=1, text="", reply="42"), self.settings)
         assert message.reply == "42"
-        self.agent.receive(event(group=10, text="", reply="42"))
+        self.agent.receive(event(user=1, text="", reply="42"))
         await self.drain()
         assert self.agent.queue.qsize() == 1
 
@@ -528,7 +237,7 @@ class TestAgent:
         await self.drain()
         assert self.agent.queue.qsize() == 1
         assert "已满" in self.bot.send.call_args.kwargs["text"]
-        self.agent.receive(event(group=10, identifier=3))
+        self.agent.receive(event(user=2, identifier=3))
         await self.drain()
         assert self.agent.queue.qsize() == 2
 
@@ -624,15 +333,15 @@ class TestAgent:
             (1, None, True),
             (2, None, False),
             (3, None, False),
-            (1, 10, True),
-            (2, 10, True),
-            (3, 10, True),
-            (1, 11, True),
-            (2, 11, True),
-            (3, 11, True),
-            (2, 12, True),
+            (1, 10, False),
+            (2, 10, False),
+            (3, 10, False),
+            (1, 11, False),
+            (2, 11, False),
+            (3, 11, False),
+            (2, 12, False),
             (3, 13, False),
-            (99, 11, True),
+            (99, 11, False),
         ),
     )
     def test_scoped_permissions(self, user, group, allowed):
@@ -645,34 +354,7 @@ class TestAgent:
         assert (
             parse_message(event(user=user, group=group), self.settings) is not None
         ) == allowed
-        assert parse_message(event(group=11, mention=False), self.settings) is not None
-
-    async def test_scoped_commands(self):
-        self.settings.private_users = set()
-        self.settings.groups = {"10": GroupSettings(), "11": GroupSettings()}
-        for command in (
-            "/help",
-            "/status",
-            "/model",
-            "/model alpha",
-            "/new",
-            "/stop",
-            "/profile",
-            "/profile forget",
-        ):
-            for candidate in (
-                event(user=2, text=command),
-                event(user=2, group=12, text=command),
-            ):
-                self.agent.receive(candidate)
-        assert not self.agent.controls
-        assert self.agent.queue.empty()
-        self.bot.send.assert_not_called()
-        self.codex.account.assert_not_called()
-        for user, group in ((2, 10), (3, 11)):
-            self.agent.receive(event(user=user, group=group, text="/help"))
-        await self.drain()
-        assert self.bot.send.call_count == 2
+        assert parse_message(event(group=11, mention=False), self.settings) is None
 
     async def test_help_dispatch(self):
         self.agent.receive(event(text="/help"))
@@ -732,7 +414,7 @@ class TestAgent:
         assert self.agent.runtime.selected_model("private-2") is None
         self.agent.receive(event(text="/model beta", group=10, identifier=6))
         await self.drain()
-        assert self.agent.runtime.selected_model("group-10") == "beta"
+        assert self.agent.runtime.selected_model("group-10") is None
         assert self.agent.runtime.selected_model("group-11") is None
         self.agent.db.close()
         self.agent = Agent(self.settings, self.bot, self.codex)
@@ -765,265 +447,21 @@ class TestAgent:
         )
         return self.setup_turn([item_done(answer), turn_done()])
 
-    async def test_group_handoff(self):
-        thread, _ = self.setup_handoff()
-        with self.agent.db:
-            self.agent.db.execute("INSERT INTO models VALUES ('group-10', 'chosen')")
-        command = parse_message(event(group=10, text="/new"), self.settings)
-        await self.agent.commands.control(command)
-        assert self.codex.thread_resume.call_args.args[0] == "old-thread"
-        assert thread.turn.call_args.kwargs["model"] == "chosen"
-        assert thread.turn.call_args.kwargs["effort"] == ReasoningEffort.medium
-        assert thread.turn.call_args.kwargs["output_schema"] == HANDOFF_SCHEMA
-        assert not self.agent.turns.contexts
-        assert self.agent.db.execute("SELECT renew FROM sessions").fetchone() == (1,)
-        assert self.agent.db.execute(
-            "SELECT summary FROM group_handoffs"
-        ).fetchone() == ("成员 1 想讨论 NixOS。",)
-        assert all("NixOS" not in str(call) for call in self.bot.send.call_args_list)
-        await self.agent.commands.control(command)
-        thread.turn.assert_awaited_once()
-        self.agent.db.close()
-        self.agent = Agent(self.settings, self.bot, self.codex)
-        thread, _ = self.setup_turn([turn_done()])
-        message = parse_message(event(group=10), self.settings)
-        with patch.object(
-            self.agent.runtime,
-            "update_group",
-            side_effect=RuntimeError("injection failed"),
-        ):
-            await self.execute(message)
-        thread.turn.assert_not_awaited()
-        assert self.agent.db.execute("SELECT summary FROM group_handoffs").fetchone()
-        await self.execute(message)
-        assert len(thread.turn.call_args.args[0]) == 1
-        self.setup_turn(
-            [
-                item_done(
-                    AgentMessageThreadItem(
-                        type="agentMessage",
-                        id="second",
-                        text='{"summary":"延续 NixOS 话题，新增音乐讨论。"}',
-                        phase=MessagePhase.final_answer,
-                    )
-                ),
-                turn_done(),
-            ]
-        )
-        await self.agent.commands.control(command)
-        assert self.agent.db.execute(
-            "SELECT summary FROM group_handoffs"
-        ).fetchone() == ("延续 NixOS 话题，新增音乐讨论。",)
-        await self.agent.commands.control(
-            parse_message(event(group=10, text="/new blank"), self.settings)
-        )
-        self.agent.db.close()
-        self.agent = Agent(self.settings, self.bot, self.codex)
-        await self.execute(message)
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "",
-            "not json",
-            "[]",
-            "{}",
-            '{"summary":" "}',
-            json.dumps({"summary": "x" * 2001}),
-        ],
-        ids=["empty", "invalid-json", "array", "missing", "blank", "too-long"],
-    )
-    async def test_handoff_invalid(self, text):
-        self.setup_handoff(text)
-        await self.agent.commands.control(
-            parse_message(event(group=10, text="/new"), self.settings)
-        )
-        self.agent.db.close()
-        self.agent = Agent(self.settings, self.bot, self.codex)
-        assert self.agent.db.execute(
-            "SELECT thread, renew FROM sessions"
-        ).fetchone() == ("old-thread", 0)
-        assert self.agent.db.execute(
-            "SELECT summary FROM group_handoffs"
-        ).fetchone() == ("previous summary",)
-        assert "原会话保留" in self.bot.send.call_args.kwargs["text"]
-
-    @pytest.mark.parametrize("action", ["/stop", "/new blank", "timeout", "shutdown"])
-    async def test_handoff_cancel(self, action):
-        thread, turn = self.setup_handoff()
-        started = asyncio.Event()
-        events = asyncio.Queue()
-
-        async def stream():
-            started.set()
-            yield await events.get()
-
-        async def interrupt():
-            events.put_nowait(turn_done(TurnStatus.interrupted))
-
-        turn.stream = stream
-        turn.interrupt.side_effect = interrupt
-        if action == "timeout":
-            self.settings.task_timeout = 0.1
-        command = parse_message(event(group=10, text="/new"), self.settings)
-        task = asyncio.create_task(self.agent.commands.control(command))
-        try:
-            await asyncio.wait_for(started.wait(), 2)
-            await self.agent.commands.control(command)
-            thread.turn.assert_awaited_once()
-            self.agent.receive(event(group=10, identifier=2))
-            self.agent.receive(event(group=11, identifier=3))
-            await self.drain()
-            assert self.agent.queue.qsize() == 1
-            assert self.agent.queue.get_nowait().key == "group-11"
-            await self.agent.commands.control(
-                parse_message(event(group=10, text="/status"), self.settings)
-            )
-            assert "执行中" in self.bot.send.call_args.kwargs["text"]
-            if action.startswith("/"):
-                await self.agent.commands.control(
-                    parse_message(event(group=10, text=action), self.settings)
-                )
-            elif action == "shutdown":
-                task.cancel()
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
-            turn.interrupt.assert_awaited_once()
-            assert not self.agent.resetting
-            assert not self.agent.commands.summaries
-            assert not self.agent.turns.contexts
-            assert self.agent.db.execute("SELECT renew FROM sessions").fetchone() == (
-                int(action == "/new blank"),
-            )
-            assert bool(
-                self.agent.db.execute("SELECT summary FROM group_handoffs").fetchone()
-            ) == (action != "/new blank")
-        finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def test_handoff_routing(self):
-        self.agent.receive(event(group=10, text="/new", identifier=1))
-        await self.drain()
-        self.codex.account.assert_not_awaited()
-        self.agent.receive(event(group=10, text="/new blank", identifier=2))
-        await self.drain()
-        assert self.agent.queue.empty()
-        self.agent.receive(event(text="/new blank", identifier=3))
-        assert self.agent.queue.get_nowait().target == {"user_id": 1}
-
-    @pytest.mark.parametrize(
-        "failure", ["failed", "error", "unlogged", "rejected", "unknown", "missing-end"]
-    )
-    async def test_handoff_failure(self, failure):
-        thread, turn = self.setup_handoff()
-        events = [turn_done(TurnStatus.failed)]
-        if failure == "error":
-            events = [
-                NS(method="error", payload=NS(will_retry=False)),
-                item_done(
-                    AgentMessageThreadItem(
-                        type="agentMessage",
-                        id="answer",
-                        text='{"summary":"must not save"}',
-                    )
-                ),
-                turn_done(),
-            ]
-        elif failure == "missing-end":
-            events = []
-
-        async def stream():
-            for event in events:
-                yield event
-
-        turn.stream = stream
-        if failure == "unlogged":
-            self.codex.account.return_value = NS(account=None)
-        elif failure == "rejected":
-            thread.turn.side_effect = JsonRpcError(-32600, "rejected")
-        elif failure == "unknown":
-            thread.turn.side_effect = ConnectionError("unknown outcome")
-        expected = SystemExit if failure in {"unknown", "missing-end"} else Exception
-        with pytest.raises(expected):
-            await self.agent.runtime.summarize(
-                parse_message(event(group=10, text="/new"), self.settings),
-                "old-thread",
-                self.settings.workspace_dir / "handoff",
-            )
-        assert self.agent.db.execute("SELECT renew FROM sessions").fetchone() == (0,)
-        assert self.codex._client.request.call_args.args[0] == "thread/unsubscribe"
-
-    async def test_handoff_race(self):
-        self.setup_handoff()
-        started = asyncio.Event()
-
-        async def summarize(*args):
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                return "late result"
-
-        with patch.object(self.agent.runtime, "summarize", side_effect=summarize):
-            task = asyncio.create_task(
-                self.agent.commands.control(
-                    parse_message(event(group=10, text="/new"), self.settings)
-                )
-            )
-            await asyncio.wait_for(started.wait(), 2)
-            await self.agent.commands.control(
-                parse_message(event(group=10, text="/stop"), self.settings)
-            )
-            await asyncio.gather(task, return_exceptions=True)
-        assert self.agent.db.execute("SELECT renew FROM sessions").fetchone() == (0,)
-        assert self.agent.db.execute(
-            "SELECT summary FROM group_handoffs"
-        ).fetchone() == ("previous summary",)
-
-    async def test_handoff_committed(self):
-        self.setup_handoff()
-        committed = asyncio.Event()
-        sent = []
-
-        async def send(message, text):
-            sent.append(text)
-            if text.startswith("总结完成"):
-                committed.set()
-                await asyncio.Event().wait()
-
-        with patch.object(self.agent.commands, "safe_send", side_effect=send):
-            task = asyncio.create_task(
-                self.agent.commands.control(
-                    parse_message(event(group=10, text="/new"), self.settings)
-                )
-            )
-            try:
-                await asyncio.wait_for(committed.wait(), 2)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        assert all("未切换" not in text for text in sent)
-        assert self.agent.db.execute("SELECT renew FROM sessions").fetchone() == (1,)
-        assert self.agent.db.execute(
-            "SELECT summary FROM group_handoffs"
-        ).fetchone() == ("成员 1 想讨论 NixOS。",)
-
     async def test_reset_scope(self):
         with self.agent.db:
             self.agent.db.execute(
-                "INSERT INTO sessions (key, thread, folder) VALUES ('group-10', 'old-thread', 'missing-folder')"
+                "INSERT INTO sessions (key, thread, folder) VALUES ('private-1', 'old-thread', 'missing-folder')"
             )
-        self.agent.receive(event(group=10, identifier=1))
-        self.agent.receive(event(group=11, identifier=2))
+        self.agent.receive(event(user=1, identifier=1))
+        self.agent.receive(event(user=2, identifier=2))
         await self.drain()
-        command = parse_message(event(group=10, text="/new blank"), self.settings)
+        command = parse_message(event(user=1, text="/new"), self.settings)
         await self.agent.commands.control(command)
         assert self.agent.queue.qsize() == 1
-        assert self.agent.queue.get_nowait().key == "group-11"
+        assert self.agent.queue.get_nowait().key == "private-2"
         assert self.agent.db.execute(
             "SELECT key, thread, folder, renew FROM sessions"
-        ).fetchone() == ("group-10", "old-thread", "missing-folder", 1)
+        ).fetchone() == ("private-1", "old-thread", "missing-folder", 1)
 
     def setup_turn(self, events):
         async def stream():
@@ -1089,7 +527,7 @@ class TestAgent:
             self.settings.image_api_key_file = self.root / "key"
         self.bot.call = AsyncMock(return_value={})
         self.setup_turn([turn_done()])
-        for incoming in (event(), event(group=10)):
+        for incoming in (event(),):
             await self.execute(parse_message(incoming, self.settings))
             options = self.codex.thread_start.call_args.kwargs
             server = options["config"]["mcp_servers"]["qq_image"]
@@ -1117,37 +555,6 @@ class TestAgent:
             )
         assert list(outside.iterdir()) == []
         self.codex._client.request.assert_not_called()
-
-    async def test_bot_nickname(self):
-        self.setup_turn([turn_done()])
-        self.bot.call = AsyncMock()
-        for index, info in enumerate(
-            (
-                {"card": " 群里\n助手 ", "nickname": "QQ助手"},
-                {"card": "另一个群", "nickname": "QQ助手"},
-                {"card": " \n ", "nickname": "QQ助手"},
-                {},
-                TimeoutError(),
-            )
-        ):
-            self.bot.call.reset_mock()
-            self.bot.call.side_effect = info if isinstance(info, Exception) else None
-            self.bot.call.return_value = info
-            group_id = 11 if index == 1 else 10
-            await self.agent.commands.control(
-                parse_message(event(group=group_id, text="/new blank"), self.settings)
-            )
-            await self.execute(parse_message(event(group=group_id), self.settings))
-            self.bot.call.assert_any_await(
-                "get_group_member_info", {"group_id": group_id, "user_id": 99}
-            )
-        self.bot.call.reset_mock()
-        await self.execute(parse_message(event(group=10), self.settings))
-        assert "base_instructions" not in self.codex.thread_resume.call_args.kwargs
-        assert all(
-            call.args[0] != "get_group_member_info"
-            for call in self.bot.call.call_args_list
-        )
 
     async def test_empty_reply(self):
         message = parse_message(event(text="", reply="42"), self.settings)
@@ -1194,7 +601,7 @@ class TestAgent:
 
     @pytest.mark.parametrize("fallback", ("引用昵称", ""))
     async def test_quote_fallback(self, fallback):
-        message = parse_message(event(group=10, text="", reply="42"), self.settings)
+        message = parse_message(event(user=1, text="", reply="42"), self.settings)
         self.bot.reply_content.return_value = ([], ["photo"], "2", fallback)
         self.bot.call.side_effect = ConnectionError("offline")
         inputs = await self.agent.turns.inputs.prepare_input(message, self.root)
@@ -1266,19 +673,6 @@ class TestAgent:
             ).fetchone()[0]
             == "completed"
         )
-
-    async def test_reminder_failure(self):
-        message = parse_message(event(group=10), self.settings)
-        self.bot.send.side_effect = [ConnectionError("offline"), None]
-        with patch.object(
-            replies,
-            "GROUP_REMINDERS",
-            ((0, "thinking_30s.png"), (0, "thinking_too_long.png")),
-        ):
-            await self.agent.replies.remind_group(
-                message, asyncio.get_running_loop().time()
-            )
-        assert self.bot.send.await_count == 2
 
     @pytest.mark.parametrize("group", (None,))
     @pytest.mark.parametrize("status", (TurnStatus.completed, TurnStatus.failed))
@@ -1355,18 +749,16 @@ class TestAgent:
             self.agent.tools.send_image, path=socket_path
         )
         task = asyncio.create_task(
-            self.agent.turns.execute(parse_message(event(group=10), self.settings))
+            self.agent.turns.execute(parse_message(event(user=1), self.settings))
         )
         try:
             await ready.wait()
-            self.bot.send.assert_not_awaited()
+            self.bot.send.reset_mock()
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 image_tool.__file__,
                 str(socket_path),
-                self.agent.turns.contexts["group-10"].folder.name,
-                "--group",
-                self.agent.turns.contexts["group-10"].token,
+                self.agent.turns.contexts["private-1"].folder.name,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
             )
@@ -1399,7 +791,6 @@ class TestAgent:
             assert {tool["name"] for tool in responses[1]["result"]["tools"]} == {
                 "send_image",
                 "list_images",
-                "view_image",
             }
             assert "isError" not in responses[2]["result"]
             assert responses[3]["result"]["structuredContent"]["already_sent"]
@@ -1412,15 +803,15 @@ class TestAgent:
             await server.wait_closed()
 
     async def test_thread_status(self):
-        message = parse_message(event(group=10, text="/status"), self.settings)
+        message = parse_message(event(user=1, text="/status"), self.settings)
         with patch.object(AsyncThread, "read", new_callable=AsyncMock) as read:
             await self.agent.commands.control(message)
             read.assert_not_called()
             assert "上下文：0 tokens" in self.bot.send.call_args.kwargs["text"]
-            assert "已提交消息批次：0 条" in self.bot.send.call_args.kwargs["text"]
+            assert "用户消息：0 条" in self.bot.send.call_args.kwargs["text"]
             with self.agent.db:
                 self.agent.db.execute(
-                    "INSERT INTO sessions (key, thread, folder) VALUES ('group-10', 'thread1', 'folder')"
+                    "INSERT INTO sessions (key, thread, folder) VALUES ('private-1', 'thread1', 'folder')"
                 )
             items = [
                 ThreadItem.model_validate(
@@ -1441,13 +832,13 @@ class TestAgent:
                     ],
                 )
             )
-            self.agent.receive(event(group=10, identifier=2))
+            self.agent.receive(event(user=1, identifier=2))
             await self.agent.commands.control(message)
             read.assert_awaited_once_with(include_turns=True)
             text = self.bot.send.call_args.kwargs["text"]
             assert "标题" not in text and "图片测试" not in text
             assert "上下文：暂未知" in text
-            assert "已提交消息批次：2 条" in text
+            assert "用户消息：2 条" in text
             for tokens in (0, 12345):
                 self.store_usage(tokens, thread="thread1")
                 await self.agent.commands.control(message)
@@ -1460,12 +851,12 @@ class TestAgent:
             assert "暂时无法读取" in self.bot.send.call_args.kwargs["text"]
             assert "上下文：约 12,345 tokens" in self.bot.send.call_args.kwargs["text"]
             await self.agent.commands.control(
-                parse_message(event(group=10, text="/new blank"), self.settings)
+                parse_message(event(user=1, text="/new"), self.settings)
             )
             read.reset_mock()
             await self.agent.commands.control(message)
             read.assert_not_called()
-            assert "已提交消息批次：0 条" in self.bot.send.call_args.kwargs["text"]
+            assert "用户消息：0 条" in self.bot.send.call_args.kwargs["text"]
             assert "上下文：0 tokens" in self.bot.send.call_args.kwargs["text"]
 
     async def test_interrupt_failure(self):
@@ -1490,7 +881,7 @@ class TestAgent:
             await self.execute(parse_message(event(), self.settings))
         turn.interrupt.assert_awaited_once()
 
-    @pytest.mark.parametrize("group", (10, None))
+    @pytest.mark.parametrize("group", (None,))
     async def test_no_login(self, group):
         self.codex.account.return_value = NS(account=None)
         await self.agent.turns.execute(parse_message(event(group=group), self.settings))
@@ -1546,7 +937,7 @@ class TestAgent:
         "tokens, gap",
         ((100000, 7201), (100001, 7200), (100001, 7201)),
     )
-    @pytest.mark.parametrize("group", (None, 10))
+    @pytest.mark.parametrize("group", (None,))
     async def test_idle_resume(self, tokens, gap, group):
         thread, _ = self.setup_turn([turn_done()])
 
@@ -1689,7 +1080,7 @@ class TestAgent:
             assert await self.agent.runtime.context_tokens("missing") is None
         assert not self.agent.runtime.usage_ready
 
-    @pytest.mark.parametrize("group", (10, None))
+    @pytest.mark.parametrize("group", (None,))
     async def test_compact_command(self, group):
         thread, _ = self.setup_turn([])
         message = parse_message(event(group=group, text="/compact"), self.settings)
@@ -1794,15 +1185,15 @@ class TestAgent:
         assert self.agent.db.execute(
             "SELECT folder, renew FROM sessions"
         ).fetchone() == ("existing", 0)
-        for group in (None, 10, 11):
-            message = parse_message(event(group=group), self.settings)
+        for user in (1, 2):
+            message = parse_message(event(user=user), self.settings)
             await self.execute(message)
             folder = self.agent.db.execute(
                 "SELECT folder FROM sessions WHERE key=?", (message.key,)
             ).fetchone()[0]
             await self.agent.commands.control(
                 parse_message(
-                    event(group=group, text="/new blank" if group else "/new"),
+                    event(user=user, text="/new"),
                     self.settings,
                 )
             )
@@ -1814,7 +1205,7 @@ class TestAgent:
             self.agent.db.execute(
                 "SELECT count(DISTINCT folder) FROM sessions"
             ).fetchone()[0]
-            == 3
+            == 2
         )
 
     async def test_steering_deadline(self):
@@ -1971,7 +1362,7 @@ class TestAgent:
         bot = OneBot(self.settings)
         receipt = {"message_id": 42}
         bot.call = AsyncMock(return_value=receipt)
-        message = parse_message(event(group=10), self.settings)
+        message = parse_message(event(user=1), self.settings)
         if sticker:
             result = await bot.send(message, image=PNG, sticker=True)
         else:
@@ -2100,125 +1491,22 @@ class TestAgent:
         self.codex.thread_start = AsyncMock(
             return_value=NS(id="t", turn=AsyncMock(return_value=turn))
         )
-        self.agent.receive(event(group=10))
+        self.agent.receive(event(user=1))
         worker = asyncio.create_task(self.agent.work())
         try:
             await asyncio.wait_for(entered.wait(), 2)
             await self.agent.commands.control(
-                parse_message(event(group=10, text="/stop"), self.settings)
+                parse_message(event(user=1, text="/stop"), self.settings)
             )
             turn.interrupt.assert_awaited_once()
-            assert [call.kwargs for call in self.bot.send.call_args_list] == [
-                {"text": "已停止本会话任务并清空队列。", "system": True}
+            assert [
+                call.kwargs
+                for call in self.bot.send.call_args_list
+                if call.kwargs.get("text") != "开始处理……"
+            ] == [
+                {"text": "任务已中断或超时，不会自动重跑。"},
+                {"text": "已停止本会话任务并清空队列。"},
             ]
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-
-    async def test_parallel_updates(self):
-        turns, queues, entered = {}, {}, {}
-        for key in ("group-10", "private-1"):
-            queues[key] = asyncio.Queue()
-            entered[key] = asyncio.Event()
-
-            async def stream(key=key):
-                entered[key].set()
-                while True:
-                    item = await queues[key].get()
-                    yield item
-                    if item.method == "turn/completed":
-                        return
-
-            turns[key] = NS(stream=stream, steer=AsyncMock(), interrupt=AsyncMock())
-        threads = {
-            key: NS(id=key, turn=AsyncMock(return_value=turns[key])) for key in turns
-        }
-
-        async def start(**options):
-            key = self.agent.db.execute(
-                "SELECT key FROM sessions WHERE folder=?",
-                (Path(options["cwd"]).name,),
-            ).fetchone()[0]
-            return threads[key]
-
-        self.codex.thread_start = AsyncMock(side_effect=start)
-        self.agent.receive(event(group=10))
-        self.agent.receive(event())
-        worker = asyncio.create_task(self.agent.work())
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*(e.wait() for e in entered.values())), 2
-            )
-            self.agent.receive(event(group=10, identifier=2, text="first"))
-            self.agent.receive(event(user=2, group=10, identifier=3, text="second"))
-            self.agent.receive(event(identifier=2, text="private update", reply="42"))
-            self.bot.reply_content.return_value = (
-                [("text", "quoted")],
-                ["photo"],
-                "2",
-                "Other",
-            )
-            for _ in range(100):
-                if turns["private-1"].steer.await_count == 1:
-                    break
-                await asyncio.sleep(0.01)
-            turns["group-10"].steer.assert_not_awaited()
-            await asyncio.gather(*self.agent.receivers.values())
-            assert threads["group-10"].turn.await_count == 1
-            assert not self.agent.groups.pending("group-10")
-            assert turns["private-1"].steer.await_count == 1
-            assert not any(
-                call.args[0] == "set_msg_emoji_like"
-                for call in self.bot.call.call_args_list
-            )
-            candidates = self.agent.groups.candidates("group-10")
-            assert [(message.sender_id, message.text) for message in candidates] == [
-                ("1", "first"),
-                ("2", "second"),
-            ]
-            steered = turns["private-1"].steer.call_args.args[0]
-            assert len(steered) == 3
-            assert isinstance(steered[1], LocalImageInput)
-            assert len(self.agent.jobs) == 2
-            self.codex.thread_start.assert_awaited()
-            assert self.codex.thread_start.await_count == 2
-            for context in self.agent.turns.contexts.values():
-                (context.folder / "out.png").write_bytes(PNG)
-                output = []
-                writer = NS(
-                    write=lambda data, output=output: output.append(json.loads(data)),
-                    drain=AsyncMock(),
-                    close=lambda: None,
-                    wait_closed=AsyncMock(),
-                )
-                reader = NS(
-                    readline=AsyncMock(
-                        return_value=json.dumps(
-                            {
-                                "session": context.folder.name,
-                                "action": "send_image",
-                                "path": "out.png",
-                            }
-                        ).encode()
-                    )
-                )
-                await self.agent.tools.send_image(reader, writer)
-                assert output[0]["ok"]
-                assert self.bot.send.call_args.args[0].key == context.message.key
-            await self.agent.commands.control(
-                parse_message(
-                    event(group=10, identifier=4, text="/new blank"), self.settings
-                )
-            )
-            turns["group-10"].interrupt.assert_awaited_once()
-            turns["private-1"].interrupt.assert_not_awaited()
-            assert "private-1" in self.agent.turns.contexts
-            assert "group-10" not in self.agent.jobs
-            queues["private-1"].put_nowait(turn_done())
-            await asyncio.wait_for(asyncio.gather(*self.agent.jobs.values()), 2)
-            statuses = dict(self.agent.db.execute("SELECT id, status FROM messages"))
-            assert statuses["99:group-10:3"] == "canceled"
-            assert statuses["99:private-1:2"] == "completed"
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -2344,8 +1632,8 @@ class TestAgent:
 
     async def test_stop_before_start(self):
         worker = asyncio.create_task(self.agent.work())
-        self.agent.receive(event(group=10))
-        self.agent.receive(event(group=10, identifier=2, text="/stop"))
+        self.agent.receive(event(user=1))
+        self.agent.receive(event(user=1, identifier=2, text="/stop"))
         try:
             await self.drain()
             assert not self.agent.jobs
@@ -2353,7 +1641,7 @@ class TestAgent:
             self.codex.account.assert_not_awaited()
             assert (
                 self.agent.db.execute(
-                    "SELECT status FROM messages WHERE id='99:group-10:1'"
+                    "SELECT status FROM messages WHERE id='99:private-1:1'"
                 ).fetchone()[0]
                 == "canceled"
             )

@@ -65,14 +65,13 @@ def is_command(message):
         or any(kind == "face" for kind, _ in message.parts)
     ):
         return False
-    if "group_id" in message.target and not message.mentioned:
-        return False
-    return (
-        message.text in {"/new", "/stop", "/status", "/help", "/compact"}
-        or ("group_id" in message.target and message.text == "/new blank")
-        or message.text.split(maxsplit=1)[:1]
-        in (["/model"], ["/prompt"], ["/group-profile"])
-    )
+    return message.text in {
+        "/new",
+        "/stop",
+        "/status",
+        "/help",
+        "/compact",
+    } or message.text.split(maxsplit=1)[:1] == ["/model"]
 
 
 @dataclass
@@ -156,11 +155,6 @@ def parse_message(event, settings):
             if sender == bot or sender not in settings.private_users:
                 return None
             key, target = f"private-{sender}", {"user_id": int(sender)}
-        elif event.get("message_type") == "group":
-            group = qq_id(event.get("group_id"))
-            if group not in settings.groups:
-                return None
-            key, target = f"group-{group}", {"group_id": int(group)}
         else:
             return None
         parts, images, reply, unsupported = parse_parts(

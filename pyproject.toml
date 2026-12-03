@@ -17,13 +17,13 @@ dev = [
 ]
 
 [tool.pyright]
-include = ["*.py", "qq_agent", "pics", "stickers", ".agents/skills/export-pi-transcript/scripts"]
+include = ["*.py", "qq_agent", ".agents/skills/export-pi-transcript/scripts"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.13"
 
 [tool.pytest.ini_options]
-testpaths = ["test_agent.py", "test_images.py", "test_auth.py", "test_runtime.py", "test_groups.py", "test_transcript.py", "test_profiles.py", "test_moderation.py"]
+testpaths = ["test_agent.py", "test_images.py", "test_auth.py", "test_runtime.py", "test_transcript.py"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
@@ -37,9 +37,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = ["qq_codex_agent", "image_tool", "image_assets"]
-packages = ["pics", "qq_agent", "stickers"]
+packages = ["qq_agent"]
 
 [tool.setuptools.package-data]
-pics = ["*.png"]
-stickers = ["sticker_config.json", "**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.gif", "**/*.webp"]
 qq_agent = ["skills/**/*", "faces.json"]

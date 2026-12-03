@@ -2,17 +2,12 @@ import asyncio
 import contextlib
 import time
 from collections import deque
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from datetime import time as daytime
 
 from .cleanup import Cleanup
 from .commands import Commands
-from .groups import Groups
 from .inputs import Inputs
-from .logging import LOG, log_text
+from .logging import LOG
 from .messages import is_command, parse_message
-from .profiles import ProfileSummary
 from .replies import Replies
 from .runtime import Runtime
 from .storage import open_database
@@ -20,12 +15,6 @@ from .tool_server import ToolServer
 from .turns import Turns
 
 THREAD_IDLE = 2 * 60 * 60
-
-
-@dataclass
-class GroupWindow:
-    deadline: float
-    changed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class Agent:
@@ -37,19 +26,10 @@ class Agent:
         self.pending = {}
         self.wake = {}
         self.controls = set()
-        self.receivers = {}
-        self.incoming = {}
-        self.scheduled = set()
-        self.group_windows = {}
-        self.group_timers = {}
-        self.profile_waiters = {}
-        self.closing = False
         self.resetting = set()
         self.replies = Replies(bot)
         self.inputs = Inputs(bot, self.replies.safe_send)
-        self.groups = Groups(settings, self.db, bot, self.inputs)
-        bot.on_sent = self.groups.sent
-        self.runtime = Runtime(settings, self.db, codex, self.inputs.group_name)
+        self.runtime = Runtime(settings, self.db, codex)
         self.turns = Turns(
             settings,
             self.db,
@@ -61,20 +41,17 @@ class Agent:
             self.wake,
             self.resetting,
             self.mark,
-            self.groups,
         )
         self.commands = Commands(
             self.db,
             codex,
             self.runtime,
-            self.turns.profiles,
             self.replies.safe_send,
             self.queue,
             self.jobs,
             self.resetting,
             self.mark,
             self.cancel_chat,
-            self.flush_group,
         )
         self.tools = ToolServer(
             self.turns.contexts,
@@ -88,17 +65,6 @@ class Agent:
     def receive(self, event):
         message = parse_message(event, self.settings)
         if message is None:
-            return
-        if "group_id" in message.target:
-            if not self.groups.record(message, self.is_command(message)):
-                return
-            if message.sender_id == message.bot_id:
-                return
-            self.incoming.setdefault(message.key, deque()).append(message)
-            if message.key not in self.receivers:
-                self.receivers[message.key] = asyncio.create_task(
-                    self.receive_group(message.key)
-                )
             return
         with self.db:
             inserted = self.db.execute(
@@ -159,234 +125,9 @@ class Agent:
             task.add_done_callback(self.controls.discard)
 
     async def control(self, message):
-        waiter = self.profile_waiters.get(message.key)
-        if waiter is not None and message.text != "/stop":
-            parts = message.text.split()
-            if message.text in {"/new", "/new blank", "/compact"} or (
-                len(parts) > 1 and parts[0] in {"/prompt", "/group-profile"}
-            ):
-                await waiter.wait()
         await self.commands.control(message)
 
-    @staticmethod
-    def next_profile(now, settings):
-        end = datetime.combine(
-            now.date(), daytime.fromisoformat(settings.profile_summary_time)
-        )
-        return end if end > now else end + timedelta(days=1)
-
-    def enqueue_profile(self, group, end):
-        key = "group-" + group
-        if key in self.resetting or key in self.profile_waiters:
-            return False
-        with self.db:
-            inserted = self.db.execute(
-                "INSERT INTO group_profile_runs VALUES (?,?) ON CONFLICT(group_id) DO UPDATE SET day=excluded.day WHERE day<excluded.day",
-                (group, end.date().isoformat()),
-            ).rowcount
-        if inserted:
-            self.profile_waiters[key] = asyncio.Event()
-            self.queue.put_nowait(ProfileSummary(key, end - timedelta(days=1), end))
-        return True
-
-    async def schedule_profiles(self):
-        due = {
-            group: self.next_profile(datetime.now(), settings)
-            for group, settings in self.settings.groups.items()
-            if settings.profile_summary_enabled
-        }
-        while not self.closing:
-            now = datetime.now()
-            for group, end in due.items():
-                if now >= end and self.enqueue_profile(group, end):
-                    due[group] = self.next_profile(now, self.settings.groups[group])
-            delay = min(
-                ((end - now).total_seconds() for end in due.values()), default=30
-            )
-            await asyncio.sleep(max(0.1, min(30, delay)))
-
-    async def summarize_profile(self, message):
-        try:
-            row = self.db.execute(
-                "SELECT thread,folder FROM sessions WHERE key=? AND renew=0",
-                (message.key,),
-            ).fetchone()
-            if not row or not row[0]:
-                LOG.info(
-                    "Profile summary skipped chat=%s reason=no-thread", message.key
-                )
-                return
-            await self.runtime.summarize(
-                message,
-                row[0],
-                self.settings.workspace_dir / row[1],
-                self.turns.profiles,
-            )
-            LOG.info("Profile summary saved chat=%s", message.key)
-        except Exception as error:
-            LOG.error(
-                "Profile summary failed chat=%s error=%s", message.key, log_text(error)
-            )
-        finally:
-            self.mark(message, "completed")
-
-    async def receive_group(self, key):
-        queued = {message.identifier for message in self.incoming[key]}
-        recovered = set()
-        for message in reversed(self.groups.unprepared(key)):
-            if message.identifier not in queued:
-                self.incoming[key].appendleft(message)
-                recovered.add(message.identifier)
-        observed = False
-        try:
-            while self.incoming[key]:
-                message = self.incoming[key].popleft()
-                command = self.is_command(message)
-                if command:
-                    self.start_control(message)
-                    # Controls establish cancellation before later arrivals.
-                    await asyncio.sleep(0)
-                    continue
-                try:
-                    quoted_bot = await self.groups.prepare(message)
-                    if (
-                        self.groups.observe(message, quoted_bot)
-                        and message.identifier not in recovered
-                    ):
-                        observed = True
-                        self.groups.retry(key)
-                        self.observe_group(message)
-                except Exception as error:
-                    LOG.error(
-                        "Group receive failed chat=%s error=%s", key, log_text(error)
-                    )
-        finally:
-            self.receivers.pop(key, None)
-            self.incoming.pop(key, None)
-            if observed or key in self.group_windows:
-                self.flush_group(key)
-
-    def observe_group(self, message):
-        window = self.group_windows.get(message.key)
-        if window is not None and not message.direct:
-            return
-        received = self.groups.arrival(message)
-        if received is None:
-            return
-        arrival = asyncio.get_running_loop().time() - max(0, time.time() - received)
-        deadline = arrival + (1 if message.direct else 15)
-        if window is None:
-            self.group_windows[message.key] = GroupWindow(deadline)
-        else:
-            window.deadline = min(window.deadline, deadline)
-
-    async def schedule_group(self, key):
-        try:
-            while not self.closing:
-                window = self.group_windows.get(key)
-                if window:
-                    window.changed.clear()
-                candidates = self.groups.candidates(key)
-                batches = self.groups.pending(key, retry=False)
-                if not candidates and not batches:
-                    self.group_windows.pop(key, None)
-                    return
-                if key in self.resetting or key in self.receivers:
-                    return
-                direct = any(message.direct for message in candidates) or any(
-                    message.direct and message.batch not in self.scheduled
-                    for message in batches
-                )
-                busy = (
-                    key in self.jobs
-                    or key in self.profile_waiters
-                    or any(message.batch in self.scheduled for message in batches)
-                )
-                if busy:
-                    LOG.debug(
-                        "Group observation waiting chat=%s reason=busy candidates=%d",
-                        key,
-                        len(candidates),
-                    )
-                    return
-                now = asyncio.get_running_loop().time()
-                delay = max(0, window.deadline - now) if window and candidates else 0
-                if not direct:
-                    delay = max(delay, self.groups.delay(key))
-                if delay > 0:
-                    LOG.debug(
-                        "Group observation waiting chat=%s candidates=%d direct=%s seconds=%.3f",
-                        key,
-                        len(candidates),
-                        direct,
-                        delay,
-                    )
-                    if window is None:
-                        window = GroupWindow(now)
-                        self.group_windows[key] = window
-                    try:
-                        await asyncio.wait_for(window.changed.wait(), delay)
-                    except TimeoutError:
-                        pass
-                    continue
-                freeze = bool(candidates) and (
-                    any(message.direct for message in candidates)
-                    or (not direct and not batches)
-                )
-                if freeze:
-                    LOG.info(
-                        "Group observation admitted chat=%s candidates=%d direct=%s",
-                        key,
-                        len(candidates),
-                        direct,
-                    )
-                    self.groups.freeze(candidates[-1])
-                    self.group_windows.pop(key, None)
-                for message in self.groups.pending(key, retry=False):
-                    if message.batch in self.scheduled:
-                        continue
-                    if direct and not message.direct:
-                        continue
-                    self.scheduled.add(message.batch)
-                    self.queue.put_nowait(message)
-                    self.mark(message, "queued")
-                    if not direct:
-                        break
-                return
-        except Exception as error:
-            LOG.error("Group scheduling failed chat=%s error=%s", key, log_text(error))
-        finally:
-            if self.group_timers.get(key) is asyncio.current_task():
-                self.group_timers.pop(key, None)
-
-    def flush_group(self, key):
-        if self.closing or not key.startswith("group-") or key in self.resetting:
-            return
-        if key in self.group_timers:
-            window = self.group_windows.get(key)
-            if window:
-                window.changed.set()
-            return
-        self.group_timers[key] = asyncio.create_task(self.schedule_group(key))
-
-    async def close_timers(self):
-        self.closing = True
-        timers = [
-            *self.group_timers.values(),
-            *self.groups.moderation.requests.values(),
-        ]
-        for timer in timers:
-            timer.cancel()
-        await asyncio.gather(*timers, return_exceptions=True)
-        self.group_windows.clear()
-
     def mark(self, message, status):
-        if isinstance(message, ProfileSummary):
-            if status not in {"queued", "running"}:
-                waiter = self.profile_waiters.pop(message.key, None)
-                if waiter is not None:
-                    waiter.set()
-            return
         LOG.info(
             "Message status chat=%s message=%s status=%s",
             message.key,
@@ -397,8 +138,6 @@ class Agent:
             self.db.execute(
                 "UPDATE messages SET status=? WHERE id=?", (status, message.identifier)
             )
-        if message.batch and status not in {"queued", "running"}:
-            self.scheduled.discard(message.batch)
 
     async def chat_work(self, key):
         try:
@@ -406,16 +145,11 @@ class Agent:
                 message = self.pending[key].popleft()
                 self.mark(message, "running")
                 try:
-                    if isinstance(message, ProfileSummary):
-                        await self.summarize_profile(message)
-                    else:
-                        await self.turns.execute(message)
+                    await self.turns.execute(message)
                 except TimeoutError:
                     pass
         finally:
             self.clear_chat(key)
-            if key.startswith("group-"):
-                self.flush_group(key)
 
     def clear_chat(self, key):
         for message in self.pending.pop(key):
@@ -437,7 +171,6 @@ class Agent:
                 self.wake[message.key].set()
                 self.queue.task_done()
         finally:
-            await self.close_timers()
             jobs = list(self.jobs.values())
             for job in jobs:
                 job.cancel()
@@ -447,13 +180,6 @@ class Agent:
 
     async def cancel_chat(self, key, identifier=None):
         self.turns.revoke_tools(key)
-        if key.startswith("group-"):
-            timer = self.group_timers.pop(key, None)
-            if timer:
-                timer.cancel()
-                await asyncio.gather(timer, return_exceptions=True)
-            self.group_windows.pop(key, None)
-            self.groups.cancel(key, identifier)
         retained = []
         while not self.queue.empty():
             queued = self.queue.get_nowait()

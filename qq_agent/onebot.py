@@ -80,6 +80,8 @@ class OneBot:
     async def send(
         self, message, text=None, image=None, *, sticker=False, system=False, quote=None
     ):
+        if set(message.target) != {"user_id"}:
+            raise ValueError("Private assistant only accepts a private recipient")
         chunks = text_chunks(
             text or "", faces="group_id" in message.target and not system
         )

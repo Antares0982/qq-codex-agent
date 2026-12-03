@@ -5,17 +5,13 @@ import os
 import shutil
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 from openai_codex import ApprovalMode, CodexConfig, Sandbox
 from openai_codex.errors import JsonRpcError
 from openai_codex.generated.v2_all import (
     ConfigReadResponse,
-    MessagePhase,
-    ReasoningEffort,
     SkillsExtraRootsSetResponse,
-    ThreadInjectItemsResponse,
     ThreadUnsubscribeResponse,
     TurnStatus,
 )
@@ -24,52 +20,15 @@ import image_tool
 from image_assets import workspace_directory
 
 from .logging import LOG, log_text
-from .profiles import parse_profile
 from .prompts import (
-    ADMIN_IDENTITY,
-    APPLICATION_LABEL,
-    BOT_IDENTITY,
     COMMON_INSTRUCTIONS,
-    GROUP_BASE_INSTRUCTIONS,
-    GROUP_INSTRUCTIONS,
-    GROUP_MEDIA_INSTRUCTIONS,
-    GROUP_PROMPT_PREFIX,
-    HANDOFF_INSTRUCTIONS,
-    HANDOFF_LABEL,
     IMAGE_INSTRUCTIONS,
-    MEMORY_INSTRUCTIONS,
-    MEMORY_LABEL,
     PILLOW_INSTRUCTIONS,
     PRIVATE_INSTRUCTIONS,
-    PROFILE_CORRECTION,
-    PROFILE_EMPTY_ERROR,
-    PROFILE_INSTRUCTIONS,
-    SNAPSHOT_PREFIX,
-    TIME_INSTRUCTIONS,
 )
-from .stickers import load_stickers, sticker_instructions
 from .transcript import Transcripts
 
 BUILTIN_SKILLS = Path(__file__).with_name("skills")
-
-
-HANDOFF_SCHEMA = {
-    "type": "object",
-    "properties": {"summary": {"type": "string"}},
-    "required": ["summary"],
-    "additionalProperties": False,
-}
-
-
-PROFILE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "valid": {"type": "array", "items": {"type": "integer"}},
-        "new": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["valid", "new"],
-    "additionalProperties": False,
-}
 
 
 async def load_skills(codex):
@@ -81,15 +40,11 @@ async def load_skills(codex):
 
 
 class Runtime:
-    def __init__(self, settings, db, codex, group_name):
+    def __init__(self, settings, db, codex):
         self.settings = settings
         self.db = db
         self.codex = codex
-        self.group_name = group_name
-        self.stickers = load_stickers()
         self.compactions = {}
-        self.image_inputs = {}
-        self.image_compactions = set()
         self.usage_ready = {}
         self.transcripts = Transcripts(settings.state_dir)
 
@@ -127,33 +82,6 @@ class Runtime:
         thread_id = getattr(payload, "thread_id", None)
         if event.method == "turn/completed":
             self.transcripts.completed(thread_id, payload.turn.id)
-        if event.method == "item/completed":
-            item = payload.item.root
-            if item.type == "contextCompaction":
-                with self.db:
-                    self.db.execute(
-                        "DELETE FROM group_snapshots WHERE thread=?", (thread_id,)
-                    )
-                    identity = (thread_id, item.id)
-                    if identity not in self.image_compactions:
-                        self.db.execute(
-                            "DELETE FROM group_image_seen WHERE thread=?", (thread_id,)
-                        )
-                        self.image_compactions.add(identity)
-            elif item.type == "userMessage":
-                pending = self.image_inputs.get(thread_id, {})
-                for content in item.content:
-                    part = content.root
-                    if part.type == "text" and part.text in pending:
-                        with self.db:
-                            self.db.executemany(
-                                "INSERT OR IGNORE INTO group_image_seen VALUES (?, ?)",
-                                [
-                                    (thread_id, image_id)
-                                    for image_id in pending.pop(part.text)
-                                ],
-                            )
-            return
         if event.method == "thread/tokenUsage/updated":
             tokens = payload.token_usage.last.total_tokens
             with self.db:
@@ -187,17 +115,6 @@ class Runtime:
                 and not payload.turn.error
                 and not state["failed"]
             )
-
-    def seen_images(self, thread_id):
-        seen = {
-            row[0]
-            for row in self.db.execute(
-                "SELECT image_id FROM group_image_seen WHERE thread=?", (thread_id,)
-            )
-        }
-        for ids in self.image_inputs.get(thread_id, {}).values():
-            seen.update(ids)
-        return seen
 
     async def context_tokens(self, thread_id):
         row = self.db.execute(
@@ -280,153 +197,6 @@ class Runtime:
                 "Thread release failed thread=%s error=%s", thread_id, log_text(error)
             )
 
-    async def summarize(self, message, thread_id, folder, profiles=None):
-        turn = reader = None
-        starting = completed = False
-        entries = None
-        group = str(message.target["group_id"])
-        instructions = HANDOFF_INSTRUCTIONS
-        schema = HANDOFF_SCHEMA
-        if profiles is not None:
-            entries = profiles.entries(group)
-            instructions = PROFILE_INSTRUCTIONS.format(
-                start=message.start.isoformat(sep=" "),
-                end=message.end.isoformat(sep=" "),
-                entries=json.dumps(
-                    {str(index): text for index, text in enumerate(entries, 1)},
-                    ensure_ascii=False,
-                ),
-                limit=self.settings.groups[group].profile_max_chars,
-            )
-            schema = PROFILE_SCHEMA
-
-        async def collect():
-            nonlocal completed
-            assert turn is not None
-            final = fallback = None
-            status = None
-            failed = False
-            async for event in turn.stream():
-                payload = event.payload
-                if event.method == "error" and not getattr(
-                    payload, "will_retry", False
-                ):
-                    failed = True
-                    LOG.error(
-                        "Summary error thread=%s error=%s", thread_id, log_text(payload)
-                    )
-                elif event.method == "item/completed":
-                    item = payload.item.root
-                    if item.type == "agentMessage":
-                        if item.phase == MessagePhase.final_answer:
-                            final = item.text
-                        elif item.phase is None:
-                            fallback = item.text
-                elif event.method == "turn/completed":
-                    completed = True
-                    status = payload.turn.status
-                    failed = failed or bool(payload.turn.error)
-                    LOG.info(
-                        "Summary completed thread=%s turn=%s status=%s error=%s",
-                        thread_id,
-                        payload.turn.id,
-                        status,
-                        log_text(payload.turn.error),
-                    )
-            if not completed or status != TurnStatus.completed or failed:
-                raise RuntimeError("交接总结未成功完成")
-            text = final if final is not None else fallback
-            if entries is not None:
-                if text is None:
-                    raise ValueError(PROFILE_EMPTY_ERROR)
-                return parse_profile(
-                    text, entries, self.settings.groups[group].profile_max_chars
-                )
-            result = json.loads(text or "")
-            summary = (
-                result["summary"]
-                if isinstance(result, dict) and set(result) == {"summary"}
-                else None
-            )
-            if not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 2000:
-                raise ValueError("交接摘要须为 1 至 2000 字符")
-            return summary.strip()
-
-        try:
-            async with asyncio.timeout(min(self.settings.task_timeout, 900)):
-                if (await self.codex.account()).account is None:
-                    raise RuntimeError("尚未登录")
-                options, model = await self.thread_options(message, folder)
-                thread = await self.codex.thread_resume(thread_id, **options)
-                if profiles is not None:
-                    await self.update_group(thread, message, profiles)
-                for attempt in range(3 if profiles is not None else 1):
-                    starting = True
-                    try:
-                        turn = await thread.turn(
-                            instructions if attempt == 0 else [],
-                            model=model,
-                            effort=ReasoningEffort.medium,
-                            approval_mode=ApprovalMode.auto_review,
-                            output_schema=schema,
-                        )
-                    except JsonRpcError:
-                        starting = False
-                        raise
-                    starting = False
-                    completed = False
-                    LOG.info(
-                        "Summary started chat=%s thread=%s turn=%s model=%s attempt=%d",
-                        message.key,
-                        thread_id,
-                        turn.id,
-                        model or "default",
-                        attempt + 1,
-                    )
-                    reader = asyncio.create_task(collect())
-                    try:
-                        result = await asyncio.shield(reader)
-                    except (ValueError, TypeError, RecursionError) as error:
-                        if profiles is None or attempt == 2:
-                            raise
-                        LOG.warning(
-                            "Profile summary invalid chat=%s attempt=%d error=%s",
-                            message.key,
-                            attempt + 1,
-                            log_text(error),
-                        )
-                        await self.inject(
-                            thread, PROFILE_CORRECTION.format(reason=error)
-                        )
-                        continue
-                    if profiles is not None:
-                        profiles.apply(group, entries, result)
-                    return result
-        finally:
-            try:
-                if starting:
-                    raise RuntimeError("Summary start outcome unknown")
-                if turn is not None and not completed:
-                    async with asyncio.timeout(10):
-                        await turn.interrupt()
-                        if reader is not None:
-                            await asyncio.gather(
-                                asyncio.shield(reader), return_exceptions=True
-                            )
-                        if not completed:
-                            raise RuntimeError("Summary interrupt outcome unknown")
-            except (Exception, asyncio.CancelledError) as error:
-                LOG.error(
-                    "Summary cleanup failed; runtime must restart: %s", log_text(error)
-                )
-                raise SystemExit(1)
-            finally:
-                if reader is not None:
-                    if not reader.done():
-                        reader.cancel()
-                    await asyncio.gather(reader, return_exceptions=True)
-                await self.release_thread(thread_id)
-
     def selected_model(self, key):
         row = self.db.execute("SELECT model FROM models WHERE key=?", (key,)).fetchone()
         return row[0] if row else self.settings.model
@@ -484,14 +254,7 @@ class Runtime:
         model = self.selected_model(message.key)
         if model:
             options["model"] = model
-        if "group_id" in message.target:
-            options["config"]["mcp_servers"]["qq_image"]["args"].append("--group")
-            options["config"]["web_search"] = "live"
-            options["config"]["features"]["retain_client_developer_messages"] = True
-        else:
-            options["developer_instructions"] = await self.developer_instructions(
-                message
-            )
+        options["developer_instructions"] = await self.developer_instructions(message)
         return options, model
 
     async def developer_instructions(self, message):
@@ -499,14 +262,7 @@ class Runtime:
             executable=sys.executable
         )
         rules += "\n" + COMMON_INSTRUCTIONS
-        if "group_id" in message.target:
-            rules += TIME_INSTRUCTIONS.format(timezone=datetime.now().astimezone())
-            rules += GROUP_MEDIA_INSTRUCTIONS
-            rules += (
-                "\n" + MEMORY_INSTRUCTIONS + "\n" + sticker_instructions(self.stickers)
-            )
-        else:
-            rules += "\n" + PRIVATE_INSTRUCTIONS
+        rules += "\n" + PRIVATE_INSTRUCTIONS
         return rules
 
     async def prepare_thread(self, message, thread_id, context, options):
@@ -515,70 +271,10 @@ class Runtime:
         if self.settings.image_api_key_file:
             server["args"].append("--generate")
             server["tool_timeout_sec"] = image_tool.GENERATION_TIMEOUT + 20
-        if "group_id" in message.target or self.settings.image_api_key_file:
             server["args"].append(context.token)
         if thread_id:
             return await self.codex.thread_resume(thread_id, **options)
-        if "group_id" in message.target:
-            nickname = await self.group_name(message.target, message.bot_id)
-            instructions = GROUP_BASE_INSTRUCTIONS + BOT_IDENTITY.format(
-                bot_id=message.bot_id, nickname=nickname
-            )
-            instructions += "\n" + GROUP_INSTRUCTIONS
-            prompt = self.db.execute(
-                "SELECT prompt FROM group_prompts WHERE group_id=?",
-                (str(message.target["group_id"]),),
-            ).fetchone()
-            if prompt and prompt[0]:
-                instructions += GROUP_PROMPT_PREFIX + prompt[0]
-            if self.settings.agent_admin_qq is not None:
-                instructions += ADMIN_IDENTITY.format(
-                    agent_admin_qq=self.settings.agent_admin_qq
-                )
-            options["base_instructions"] = instructions
         return await self.codex.thread_start(**options)
-
-    async def update_group(self, thread, message, profiles):
-        group = str(message.target["group_id"])
-        handoff = self.db.execute(
-            "SELECT summary FROM group_handoffs WHERE group_id=?", (group,)
-        ).fetchone()
-        instructions = SNAPSHOT_PREFIX + json.dumps(
-            {
-                APPLICATION_LABEL: await self.developer_instructions(message),
-                MEMORY_LABEL: profiles.group_profile(group),
-                HANDOFF_LABEL: handoff[0] if handoff else "",
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        previous = self.db.execute(
-            "SELECT instructions FROM group_snapshots WHERE thread=?", (thread.id,)
-        ).fetchone()
-        if previous and previous[0] == instructions:
-            return
-        await self.inject(thread, instructions)
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO group_snapshots VALUES (?, ?)",
-                (thread.id, instructions),
-            )
-
-    async def inject(self, thread, text):
-        await self.codex._client.request(
-            "thread/inject_items",
-            {
-                "threadId": thread.id,
-                "items": [
-                    {
-                        "type": "message",
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": text}],
-                    }
-                ],
-            },
-            response_model=ThreadInjectItemsResponse,
-        )
 
 
 def prepare_home(settings):

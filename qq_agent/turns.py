@@ -6,11 +6,9 @@ from openai_codex import ApprovalMode
 from openai_codex.errors import JsonRpcError
 from openai_codex.generated.v2_all import ReasoningEffort, TurnStatus
 
-from .group_turns import GroupTurn
 from .images import Images
 from .logging import LOG, log_text
 from .messages import ImageTurn
-from .profiles import Profiles
 
 
 class Turns:
@@ -26,7 +24,6 @@ class Turns:
         wake,
         resetting,
         mark,
-        groups,
     ):
         self.settings = settings
         self.db = db
@@ -38,24 +35,10 @@ class Turns:
         self.wake = wake
         self.resetting = resetting
         self.mark = mark
-        self.groups = groups
         self.contexts = {}
-        self.profiles = Profiles(db, replies.bot, settings)
-        self.images = Images(db, replies.bot, self.contexts, groups)
+        self.images = Images(db, replies.bot, self.contexts)
 
     async def execute(self, message):
-        if "group_id" in message.target and (
-            message.batch or message.text != "/compact"
-        ):
-            if message.batch is None:
-                if not self.groups.record(message):
-                    return
-                quoted = await self.groups.prepare(message)
-                if not self.groups.observe(message, quoted):
-                    return
-                message = self.groups.freeze(message)
-            await GroupTurn(self, message).run()
-            return
         turn = context = steering = reminder = None
         thread = None
         started = time.monotonic()
@@ -92,8 +75,6 @@ class Turns:
                 if manual:
                     await self.compact_manual(message, thread)
                     return
-                if "group_id" in message.target:
-                    await self.runtime.update_group(thread, message, self.profiles)
                 reminder = await self.start_notices(context)
                 usage = self.db.execute(
                     "SELECT tokens FROM context_usage WHERE thread=?", (thread.id,)
@@ -196,13 +177,7 @@ class Turns:
         if requested and thread_id:
             await self.runtime.release_thread(thread_id)
             thread_id = None
-        inputs = (
-            []
-            if manual
-            else self.groups.input(message)
-            if message.batch
-            else await self.inputs.prepare_input(message, folder)
-        )
+        inputs = [] if manual else await self.inputs.prepare_input(message, folder)
         if inputs is None:
             self.mark(message, "failed")
             return
@@ -339,9 +314,7 @@ class Turns:
         else:
             await self.replies.safe_send(
                 message,
-                "哎呀！宕机了……"
-                if "group_id" in message.target
-                else "任务未完成，详细错误已记录到服务日志。",
+                "任务未完成，详细错误已记录到服务日志。",
             )
             self.mark(message, "failed")
 

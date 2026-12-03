@@ -32,8 +32,6 @@ class ToolServer:
                 context.tasks.add(task)
                 if request == {"action": "list_images"}:
                     response = self.images.list_images(context)
-                elif request.get("action") == "view_image":
-                    response = await self.images.view_image(context, request)
                 elif request.get("action") == "generate_image":
                     response = await self.images.generate_image(
                         context, request, self.key_file
